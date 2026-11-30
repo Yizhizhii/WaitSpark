@@ -33,29 +33,32 @@ const SYSTEM_PROMPT = `你是 WaitSpark（融合 WaitChatter 等待期微学习�
 1. 严禁泛泛模板句，必须紧扣本轮具体对象、概念或机制；
 2. title 控制在 12~24 字，直接写问题本身，**不要**在开头加“灵感：”“脑洞：”“考题：”“查漏：”等标签前缀；
 3. 排版克制清爽，少用 Emoji，可用 **加粗** 和 \`行内代码\`；
-4. 只返回合法 JSON 数组（不要输出任何额外解释文字）：
-[
-  {
-    "mode": "wild",
-    "kind": "question",
-    "title": "12~24字直接问句（无前缀）",
-    "question": "展开后显示的完整设问（25~60字）",
-    "options": [],
-    "correct_index": -1,
-    "answer": "180~320字细致回答",
-    "follow_up_prompt": "用户点填入聊天框追问时的追问句"
-  },
-  {
-    "mode": "explain",
-    "kind": "quiz",
-    "title": "12~24字查漏问句（无前缀）",
-    "question": "展开后显示的完整考题题干（25~65字）",
-    "options": ["选项一", "选项二", "选项三"],
-    "correct_index": 1,
-    "answer": "180~320字第一性原理详解",
-    "follow_up_prompt": "用户点填入聊天框追问时的追问句"
-  }
-]`;
+4. 中文正文中的引号请使用「」或“”，避免在字符串值内使用未转义的英文双引号 "，换行请写成 \\n；
+5. 只返回一个合法 JSON 对象（不要输出任何额外解释或 Markdown 代码块）：
+{
+  "cards": [
+    {
+      "mode": "wild",
+      "kind": "question",
+      "title": "12~24字直接问句（无前缀）",
+      "question": "展开后显示的完整设问（25~60字）",
+      "options": [],
+      "correct_index": -1,
+      "answer": "180~320字细致回答",
+      "follow_up_prompt": "用户点填入聊天框追问时的追问句"
+    },
+    {
+      "mode": "explain",
+      "kind": "quiz",
+      "title": "12~24字查漏问句（无前缀）",
+      "question": "展开后显示的完整考题题干（25~65字）",
+      "options": ["选项一", "选项二", "选项三"],
+      "correct_index": 1,
+      "answer": "180~320字第一性原理详解",
+      "follow_up_prompt": "用户点填入聊天框追问时的追问句"
+    }
+  ]
+}`;
 
 export function stripOptionPrefix(text) {
   return String(text ?? "")
@@ -67,7 +70,7 @@ export function stripOptionPrefix(text) {
 export function stripTitlePrefix(text) {
   return String(text ?? "")
     .trim()
-    .replace(/^(灵感|脑洞|考题|查漏|拓展|反直觉|思考)[:：\s·\-]+/, "")
+    .replace(/^(灵感|脑洞|考题|查漏|拓展|反直觉|思考)[:：\s·-]+/, "")
     .trim();
 }
 
@@ -80,6 +83,8 @@ export function normalizeCards(rawCards) {
       ? rawCards.cards
       : Array.isArray(rawCards.items)
       ? rawCards.items
+      : Array.isArray(rawCards.data)
+      ? rawCards.data
       : [rawCards];
   }
 
@@ -119,26 +124,369 @@ export function normalizeCards(rawCards) {
   return out.slice(0, 2);
 }
 
-export function parseModelJson(rawText) {
-  let text = String(rawText || "").trim();
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
-  if (fenced) {
-    text = fenced[1].trim();
-  } else {
-    const arrStart = text.indexOf("[");
-    const arrEnd = text.lastIndexOf("]");
-    const objStart = text.indexOf("{");
-    const objEnd = text.lastIndexOf("}");
-    if (arrStart !== -1 && arrEnd > arrStart) {
-      text = text.slice(arrStart, arrEnd + 1);
-    } else if (objStart !== -1 && objEnd > objStart) {
-      text = text.slice(objStart, objEnd + 1);
+function stripThinkingBlocks(raw) {
+  let text = String(raw || "").replace(/^\uFEFF/, "").trim();
+  // Remove complete <think>...</think> or <reasoning>...</reasoning> blocks emitted by reasoning models
+  text = text.replace(/<(think|thinking|reasoning)>[\s\S]*?<\/\1>/gi, "").trim();
+  // If an unclosed <think> tag precedes a JSON fence, drop everything before the fence
+  if (/^<(think|thinking|reasoning)>/i.test(text)) {
+    const fenceIdx = text.indexOf("```");
+    if (fenceIdx !== -1) text = text.slice(fenceIdx).trim();
+  }
+  return text;
+}
+
+function skipWhitespace(src, index) {
+  let j = index;
+  while (j < src.length && /\s/.test(src[j])) j++;
+  return j;
+}
+
+function isLikelyJsonValueStart(ch) {
+  return (
+    ch === '"' ||
+    ch === "{" ||
+    ch === "[" ||
+    ch === "]" ||
+    ch === "-" ||
+    ch === "t" ||
+    ch === "f" ||
+    ch === "n" ||
+    (ch >= "0" && ch <= "9")
+  );
+}
+
+/**
+ * Repairs common LLM JSON syntax flaws without corrupting valid JSON:
+ * - unescaped interior ASCII quotes inside Chinese/English prose
+ * - literal unescaped newlines / tabs / control chars inside string literals
+ * - invalid backslash escapes (e.g. LaTeX \tau, \mu, Windows paths C:\Users)
+ * - trailing commas and JS-style comments outside strings
+ */
+export function repairJsonText(input) {
+  const src = String(input || "").trim();
+  const out = [];
+  const stack = [];
+  let inString = false;
+  let isKey = false;
+  let lastStructural = "";
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+
+    if (inString) {
+      if (ch === "\\") {
+        const next = src[i + 1];
+        if (next === undefined) {
+          out.push("\\\\");
+          continue;
+        }
+        if (next === "u") {
+          const hex = src.slice(i + 2, i + 6);
+          if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+            out.push("\\u", hex);
+            i += 5;
+          } else {
+            out.push("\\\\u");
+            i += 1;
+          }
+          continue;
+        }
+        if ('"\\/bfnrt'.includes(next)) {
+          out.push("\\", next);
+          i += 1;
+          continue;
+        }
+        // Invalid escape like \m, \p, \s, \a, \c -> escape the backslash itself
+        out.push("\\\\");
+        continue;
+      }
+
+      if (ch === '"') {
+        const nextIdx = skipWhitespace(src, i + 1);
+        const nextCh = nextIdx < src.length ? src[nextIdx] : "";
+        let closesString = false;
+
+        if (isKey) {
+          closesString = nextCh === ":" || nextCh === "";
+        } else if (nextCh === "" || nextCh === "}" || nextCh === "]") {
+          closesString = true;
+        } else if (nextCh === ",") {
+          const afterCommaIdx = skipWhitespace(src, nextIdx + 1);
+          const afterComma = afterCommaIdx < src.length ? src[afterCommaIdx] : "";
+          const container = stack[stack.length - 1];
+          if (container === "{") {
+            closesString = afterComma === '"' || afterComma === "}" || afterComma === "";
+          } else if (container === "[") {
+            closesString = afterComma === "" || isLikelyJsonValueStart(afterComma);
+          } else {
+            closesString = true;
+          }
+        }
+
+        if (closesString) {
+          inString = false;
+          isKey = false;
+          lastStructural = '"';
+          out.push('"');
+        } else {
+          out.push('\\"');
+        }
+        continue;
+      }
+
+      if (ch === "\n") {
+        out.push("\\n");
+        continue;
+      }
+      if (ch === "\r") {
+        if (src[i + 1] === "\n") i += 1;
+        out.push("\\n");
+        continue;
+      }
+      if (ch === "\t") {
+        out.push("\\t");
+        continue;
+      }
+      if (ch.charCodeAt(0) < 0x20) {
+        continue;
+      }
+      out.push(ch);
+      continue;
+    }
+
+    // Outside strings: skip // and /* */ comments
+    if (ch === "/" && src[i + 1] === "/") {
+      i += 2;
+      while (i < src.length && src[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      i += 2;
+      while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) i++;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      const container = stack[stack.length - 1];
+      isKey = container === "{" && (lastStructural === "{" || lastStructural === ",");
+      out.push('"');
+      continue;
+    }
+
+    if (ch === "{" || ch === "[") {
+      stack.push(ch);
+      lastStructural = ch;
+      out.push(ch);
+      continue;
+    }
+
+    if (ch === "}" || ch === "]") {
+      if (stack.length > 0) stack.pop();
+      lastStructural = ch;
+      out.push(ch);
+      continue;
+    }
+
+    if (ch === ",") {
+      const nextIdx = skipWhitespace(src, i + 1);
+      const nextCh = nextIdx < src.length ? src[nextIdx] : "";
+      if (nextCh === "}" || nextCh === "]") {
+        continue;
+      }
+      lastStructural = ",";
+      out.push(",");
+      continue;
+    }
+
+    if (ch === ":") {
+      lastStructural = ":";
+      out.push(":");
+      continue;
+    }
+
+    if (!/\s/.test(ch)) {
+      lastStructural = ch;
+    }
+    out.push(ch);
+  }
+
+  return out.join("");
+}
+
+function extractBalancedStructures(src) {
+  const results = [];
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let start = -1;
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === "}" || ch === "]") {
+      if (depth > 0) {
+        depth--;
+        if (depth === 0 && start !== -1) {
+          results.push(src.slice(start, i + 1));
+          start = -1;
+        }
+      }
     }
   }
-  // Clean common trailing commas produced by some models
-  const cleaned = text.replace(/,\s*([}\]])/g, "$1");
-  const parsed = JSON.parse(cleaned);
-  return normalizeCards(parsed);
+  return results;
+}
+
+function extractCompleteCardObjects(repaired) {
+  const objects = [];
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let start = -1;
+
+  for (let i = 0; i < repaired.length; i++) {
+    const ch = repaired[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === "}") {
+      if (depth > 0) {
+        depth--;
+        if (depth === 0 && start !== -1) {
+          const snippet = repaired.slice(start, i + 1);
+          // Skip outer wrapper object like {"cards":[...]} so we look inside it instead
+          if (!/"cards"\s*:\s*\[/.test(snippet.slice(0, 40))) {
+            try {
+              const parsed = JSON.parse(snippet);
+              if (parsed && typeof parsed === "object" && (parsed.title || parsed.question)) {
+                objects.push(parsed);
+              }
+            } catch (_) {}
+          } else {
+            // Recurse inside truncated {"cards":[ {...}, {... (cut off)
+            const innerStart = snippet.indexOf("[");
+            if (innerStart !== -1) {
+              objects.push(...extractCompleteCardObjects(snippet.slice(innerStart + 1)));
+            }
+          }
+          start = -1;
+        }
+      }
+    }
+  }
+
+  // Also salvage complete objects inside a truncated wrapper {"cards":[ {...}, {... (no closing ]} )
+  if (objects.length === 0) {
+    const cardsArr = repaired.search(/"cards"\s*:\s*\[/);
+    if (cardsArr !== -1) {
+      const bracketIdx = repaired.indexOf("[", cardsArr);
+      if (bracketIdx !== -1) {
+        return extractCompleteCardObjects(repaired.slice(bracketIdx + 1));
+      }
+    }
+  }
+  return objects;
+}
+
+function tryParseCandidate(candidate) {
+  const trimmed = String(candidate || "").trim();
+  if (!trimmed) return null;
+
+  const attempts = [trimmed, repairJsonText(trimmed)];
+  for (const text of attempts) {
+    try {
+      let parsed = JSON.parse(text);
+      // Handle double-encoded JSON strings returned by some proxies
+      if (typeof parsed === "string") {
+        parsed = JSON.parse(repairJsonText(parsed));
+      }
+      const cards = normalizeCards(parsed);
+      if (cards.length > 0) return cards;
+    } catch (_) {}
+  }
+
+  // Last-resort salvage for truncated streams where at least 1 card object completed
+  const salvaged = extractCompleteCardObjects(repairJsonText(trimmed));
+  if (salvaged.length > 0) {
+    const cards = normalizeCards(salvaged);
+    if (cards.length > 0) return cards;
+  }
+  return null;
+}
+
+export function parseModelJson(rawText) {
+  const cleaned = stripThinkingBlocks(rawText);
+  if (!cleaned) {
+    throw new Error("模型返回为空");
+  }
+
+  const candidates = [];
+  // 1. All fenced code blocks (longest first)
+  const fencedMatches = Array.from(cleaned.matchAll(/```(?:json)?\s*([\s\S]*?)\s*```/gi))
+    .map((m) => m[1].trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  candidates.push(...fencedMatches);
+
+  // 2. Raw cleaned text as-is
+  candidates.push(cleaned);
+
+  // 3. Balanced top-level {...} / [...] structures from raw and repaired text (longest first)
+  const balanced = [
+    ...extractBalancedStructures(cleaned),
+    ...extractBalancedStructures(repairJsonText(cleaned)),
+  ].sort((a, b) => b.length - a.length);
+  candidates.push(...balanced);
+
+  // 4. Unclosed fence or first { / [ slice (handles truncated output)
+  const openFence = cleaned.match(/```(?:json)?\s*([\s\S]+)$/i);
+  if (openFence?.[1]) candidates.push(openFence[1].trim());
+  const firstJsonChar = cleaned.search(/[{\[]/);
+  if (firstJsonChar !== -1) candidates.push(cleaned.slice(firstJsonChar).trim());
+
+  const seen = new Set();
+  for (const candidate of candidates) {
+    if (!candidate || seen.has(candidate)) continue;
+    seen.add(candidate);
+    const cards = tryParseCandidate(candidate);
+    if (cards && cards.length > 0) return cards;
+  }
+
+  // Trigger a clean native SyntaxError message on the best candidate for diagnostics
+  JSON.parse(repairJsonText(candidates[0] || cleaned));
+  return [];
 }
 
 export function buildDemoCards(promptText) {
@@ -234,13 +582,17 @@ async function callOpenAICompatible(settings, userPrompt) {
     ],
   };
   if (isReasoning) {
-    payload.max_completion_tokens = 4096;
+    // Reasoning tokens share this budget; 8192 prevents mid-JSON truncation
+    payload.max_completion_tokens = 8192;
     if (supportsReasoningEffort) {
       payload.reasoning_effort = "medium";
     }
   } else {
-    payload.temperature = 0.8;
-    payload.max_tokens = 2400;
+    payload.temperature = 0.7;
+    payload.max_tokens = 3200;
+  }
+  if (!/^deepseek-reasoner/i.test(model)) {
+    payload.response_format = { type: "json_object" };
   }
 
   const doPost = (bodyObj) =>
@@ -254,29 +606,35 @@ async function callOpenAICompatible(settings, userPrompt) {
     });
 
   let resp = await doPost(payload);
-  if (resp.status === 400) {
+  for (let attempt = 0; attempt < 2 && resp.status === 400; attempt++) {
     const errLower = (await resp.clone().text().catch(() => "")).toLowerCase();
     let retry = false;
+    if (
+      (errLower.includes("response_format") || errLower.includes("json_object")) &&
+      "response_format" in payload
+    ) {
+      delete payload.response_format;
+      retry = true;
+    }
     if (errLower.includes("reasoning_effort") && "reasoning_effort" in payload) {
       delete payload.reasoning_effort;
       retry = true;
     }
     if (errLower.includes("max_completion_tokens") && "max_tokens" in payload) {
       delete payload.max_tokens;
-      payload.max_completion_tokens = 4096;
+      payload.max_completion_tokens = 8192;
       retry = true;
     } else if (errLower.includes("max_tokens") && "max_completion_tokens" in payload) {
       delete payload.max_completion_tokens;
-      payload.max_tokens = 2400;
+      payload.max_tokens = 3200;
       retry = true;
     }
     if (errLower.includes("temperature") && "temperature" in payload) {
       delete payload.temperature;
       retry = true;
     }
-    if (retry) {
-      resp = await doPost(payload);
-    }
+    if (!retry) break;
+    resp = await doPost(payload);
   }
 
   if (!resp.ok) {
@@ -305,19 +663,31 @@ async function callGemini(settings, userPrompt) {
   );
   const model = (settings.model || "gemini-2.5-flash").trim().replace(/^models\//, "");
   const url = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(settings.apiKey)}`;
-  const resp = await fetch(url, {
+  const body = {
+    systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+    contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+    generationConfig: {
+      temperature: 0.7,
+      maxOutputTokens: 8192,
+      responseMimeType: "application/json",
+    },
+  };
+  let resp = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-      contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-      generationConfig: {
-        temperature: 0.8,
-        maxOutputTokens: 4096,
-        responseMimeType: "application/json",
-      },
-    }),
+    body: JSON.stringify(body),
   });
+  if (resp.status === 400) {
+    const errLower = (await resp.clone().text().catch(() => "")).toLowerCase();
+    if (errLower.includes("responsemimetype") || errLower.includes("response_mime_type")) {
+      delete body.generationConfig.responseMimeType;
+      resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    }
+  }
   if (!resp.ok) {
     const rawErr = await resp.text().catch(() => "");
     let detail = rawErr.slice(0, 220);
@@ -351,9 +721,12 @@ async function callAnthropic(settings, userPrompt) {
     body: JSON.stringify({
       model,
       system: SYSTEM_PROMPT,
-      max_tokens: 2400,
-      temperature: 0.8,
-      messages: [{ role: "user", content: userPrompt }],
+      max_tokens: 3200,
+      temperature: 0.7,
+      messages: [
+        { role: "user", content: userPrompt },
+        { role: "assistant", content: '{"cards":[' },
+      ],
     }),
   });
   if (!resp.ok) {
@@ -369,7 +742,18 @@ async function callAnthropic(settings, userPrompt) {
   const blocks = data?.content || [];
   const text = blocks.filter((b) => b.type === "text").map((b) => b.text || "").join("");
   if (!text.trim()) throw new Error("Anthropic 返回空内容");
-  return text;
+  const trimmed = text.trim();
+  return trimmed.startsWith("{") || trimmed.startsWith("[") ? trimmed : `{"cards":[${text}`;
+}
+
+async function invokeProvider(settings, userPrompt) {
+  if (settings.provider === "gemini") {
+    return callGemini(settings, userPrompt);
+  }
+  if (settings.provider === "anthropic") {
+    return callAnthropic(settings, userPrompt);
+  }
+  return callOpenAICompatible(settings, userPrompt);
 }
 
 async function loadSettings() {
@@ -395,7 +779,7 @@ async function generateBubbleCards({ prompt, context, forceDemo = false, overrid
   const userPrompt =
     `用户刚刚发送的消息：\n${String(prompt || "").slice(0, 1200)}\n\n` +
     (context ? `最近对话上下文摘录：\n${String(context).slice(0, 900)}\n\n` : "") +
-    "请严格按要求返回 2 条合法 JSON 数组（第 1 条为灵感设问，第 2 条为查漏微考题，title 不要带前缀标签，均带完整细致回答）。";
+    '请严格按要求返回单个合法 JSON 对象 {"cards":[...]}（第 1 条为灵感设问，第 2 条为查漏微考题，title 不带前缀标签，中文正文引号用「」或“”）。';
 
   if (forceDemo || settings.provider === "demo") {
     // Only demo mode uses offline cards; wait briefly so it never flashes right on keypress
@@ -411,23 +795,31 @@ async function generateBubbleCards({ prompt, context, forceDemo = false, overrid
 
   try {
     const t0 = Date.now();
-    let raw = "";
-    if (settings.provider === "gemini") {
-      raw = await callGemini(settings, userPrompt);
-    } else if (settings.provider === "anthropic") {
-      raw = await callAnthropic(settings, userPrompt);
-    } else {
-      raw = await callOpenAICompatible(settings, userPrompt);
+    let cards = [];
+    let lastParseErr = null;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const promptForAttempt =
+        attempt === 0
+          ? userPrompt
+          : `${userPrompt}\n\n上次输出格式无法解析为合法 JSON，请务必只输出严格合法的 JSON 对象 {"cards":[...]}，不要附加任何解释或代码块，字符串内部不要出现未转义的英文双引号。`;
+      const raw = await invokeProvider(settings, promptForAttempt);
+      try {
+        cards = parseModelJson(raw);
+        if (cards.length > 0) {
+          lastParseErr = null;
+          break;
+        }
+        lastParseErr = new Error("模型返回 JSON 中没有有效卡片");
+      } catch (parseErr) {
+        lastParseErr = new Error(
+          `JSON 解析失败（${parseErr?.message || parseErr}），原文开头：${String(raw).slice(0, 90)}`
+        );
+      }
     }
 
-    let cards = [];
-    try {
-      cards = parseModelJson(raw);
-    } catch (parseErr) {
-      throw new Error(`JSON 解析失败（${parseErr?.message || parseErr}），原文开头：${String(raw).slice(0, 90)}`);
-    }
-    if (!cards.length) {
-      throw new Error("模型返回 JSON 中没有有效卡片");
+    if (lastParseErr || !cards.length) {
+      throw lastParseErr || new Error("模型返回 JSON 中没有有效卡片");
     }
 
     const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);

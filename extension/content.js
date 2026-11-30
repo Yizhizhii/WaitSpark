@@ -142,12 +142,16 @@
 
   // ---------------- Shadow DOM Light-Theme Bubble ----------------
 
+  function shouldAlignRight() {
+    return /(^|\.)(chatgpt\.com|chat\.openai\.com)$/i.test(location.hostname);
+  }
+
   function ensureShadowHost() {
     if (hostEl && document.documentElement.contains(hostEl)) return;
     hostEl = document.createElement("div");
     hostEl.id = HOST_ID;
     hostEl.style.cssText =
-      "position:fixed;z-index:2147483000;pointer-events:none;left:0;bottom:0;margin:0;padding:0;will-change:width,left,bottom;";
+      "position:fixed;z-index:2147483000;pointer-events:none;bottom:0;margin:0;padding:0;will-change:width,left,right,bottom;";
     document.documentElement.appendChild(hostEl);
     shadow = hostEl.attachShadow({ mode: "open" });
 
@@ -163,6 +167,10 @@
         pointer-events: auto;
         width: 100%;
         transform-origin: left bottom;
+      }
+      .ws-wrap.is-right,
+      .ws-wrap.is-right .ws-bubble {
+        transform-origin: right bottom;
       }
 
       /* Silky Apple / Linear motion curves */
@@ -500,7 +508,7 @@
     `;
     shadow.appendChild(style);
     containerEl = document.createElement("div");
-    containerEl.className = "ws-wrap";
+    containerEl.className = shouldAlignRight() ? "ws-wrap is-right" : "ws-wrap";
     shadow.appendChild(containerEl);
   }
 
@@ -511,11 +519,16 @@
     const vh = window.innerHeight;
     const expanded = state.view === "expanded";
     const targetMax = expanded ? 560 : 440;
+    const alignRight = shouldAlignRight();
+
+    if (containerEl) {
+      containerEl.classList.toggle("is-right", alignRight);
+    }
 
     // Enable smooth geometry gliding only after the initial placement so it never flies across screen
     if (state.placedOnce) {
       hostEl.style.transition =
-        "width 260ms cubic-bezier(0.16, 1, 0.3, 1), left 220ms cubic-bezier(0.16, 1, 0.3, 1), bottom 220ms cubic-bezier(0.16, 1, 0.3, 1)";
+        "width 260ms cubic-bezier(0.16, 1, 0.3, 1), left 220ms cubic-bezier(0.16, 1, 0.3, 1), right 220ms cubic-bezier(0.16, 1, 0.3, 1), bottom 220ms cubic-bezier(0.16, 1, 0.3, 1)";
     } else {
       hostEl.style.transition = "none";
     }
@@ -524,15 +537,23 @@
       const rect = composer.getBoundingClientRect();
       if (rect.width > 180 && rect.height > 20 && rect.bottom <= vh + 40) {
         const width = Math.max(290, Math.min(targetMax, rect.width));
-        let left = rect.left;
-        if (left + width > vw - 14) left = vw - width - 14;
-        left = Math.max(14, left);
-
         let bottom = vh - rect.top + 10;
         bottom = Math.max(76, Math.min(vh - 110, bottom));
 
         hostEl.style.width = `${Math.round(width)}px`;
-        hostEl.style.left = `${Math.round(left)}px`;
+        if (alignRight) {
+          let right = vw - rect.right;
+          if (right + width > vw - 14) right = vw - width - 14;
+          right = Math.max(14, right);
+          hostEl.style.left = "auto";
+          hostEl.style.right = `${Math.round(right)}px`;
+        } else {
+          let left = rect.left;
+          if (left + width > vw - 14) left = vw - width - 14;
+          left = Math.max(14, left);
+          hostEl.style.right = "auto";
+          hostEl.style.left = `${Math.round(left)}px`;
+        }
         hostEl.style.bottom = `${Math.round(bottom)}px`;
         state.placedOnce = true;
         return;
@@ -541,7 +562,13 @@
 
     const width = Math.min(targetMax, vw - 28);
     hostEl.style.width = `${Math.round(width)}px`;
-    hostEl.style.left = `${Math.round((vw - width) / 2)}px`;
+    if (alignRight) {
+      hostEl.style.left = "auto";
+      hostEl.style.right = `${Math.round(Math.max(14, (vw - width) / 2))}px`;
+    } else {
+      hostEl.style.right = "auto";
+      hostEl.style.left = `${Math.round((vw - width) / 2)}px`;
+    }
     hostEl.style.bottom = "108px";
     state.placedOnce = true;
   }

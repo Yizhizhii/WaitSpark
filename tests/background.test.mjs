@@ -112,3 +112,58 @@ test("content.js keeps minimalist UI without header text and uses 灵感 / 查�
   assert.ok(!src.includes("考题"));
   assert.ok(src.includes('"灵感"') && src.includes('"查漏"'));
 });
+
+test("parseModelJson repairs unescaped quotes, raw newlines, LaTeX escapes, and <think> blocks", () => {
+  const nasty = `<think>先列出 [1] 和 [2] 思路，注意 {公式}。</think>
+好的，下面是结果 [参考]:
+{
+  "cards": [
+    {
+      "mode": "wild",
+      "kind": "question",
+      "title": "为什么 "主动加约束" 反而更快？",
+      "question": "若采用 "低自由度" 策略，公式 \\tau = r \\times F 与 \\mu 会有何变化？",
+      "options": [],
+      "correct_index": -1,
+      "answer": "第一段：不要把 "均值": 当成全部，路径 C:\\Users\\demo\\cfg。
+第二段：\\alpha 与 \\sigma 共同决定稳定性。",
+      "follow_up_prompt": "继续分析 "约束" 机制"
+    },
+    {
+      "mode": "explain",
+      "kind": "quiz",
+      "title": "接触刚度调高为何容易抖散？",
+      "question": "把接触刚度提高 10 倍后最先触发什么问题？",
+      "options": ["A. "收敛" 变快", "B. 显式步长失稳", "C. 摩擦归零"],
+      "correct_index": 1,
+      "answer": "**正解 B**：步长需要匹配特征频率。"
+    }
+  ]
+}`;
+
+  const cards = parseModelJson(nasty);
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].mode, "wild");
+  assert.ok(cards[0].title.includes('"主动加约束"'));
+  assert.ok(cards[0].answer.includes("\n"));
+  assert.ok(cards[0].answer.includes("\\alpha"));
+  assert.equal(cards[1].mode, "explain");
+  assert.equal(cards[1].options[0], '"收敛" 变快');
+});
+
+test("parseModelJson salvages complete cards from truncated LLM responses", () => {
+  const truncated = `{"cards":[{"mode":"wild","kind":"question","title":"把算力花在时延标定上更好吗？","question":"仿真预算优先给时延建模是否更稳？","options":[],"correct_index":-1,"answer":"先对准主误差源。","follow_up_prompt":"对比时延建模与接触微调"},{"mode":"explain","kind":"quiz","title":"被截断的第二条","question":"截断`;
+  const cards = parseModelJson(truncated);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].mode, "wild");
+  assert.equal(cards[0].title, "把算力花在时延标定上更好吗？");
+});
+
+test("parseModelJson handles odd unescaped quote marks with leading and trailing prose", () => {
+  const oddQuote = `说明 [1] 如下：
+{"cards":[{"mode":"wild","kind":"question","title":"为什么 14" 屏幕配高刷更省眼？","question":"在 14" 屏幕上提高刷新率是否降低视觉疲劳？","options":[],"correct_index":-1,"answer":"减少低频频闪与拖影。","follow_up_prompt":"比较刷新率与 PWM 调光"}]}
+希望能帮到你！`;
+  const cards = parseModelJson(oddQuote);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].title, '为什么 14" 屏幕配高刷更省眼？');
+});
